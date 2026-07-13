@@ -1645,6 +1645,23 @@ const shareExpiryToDate = (expiry) => {
   return null;
 };
 
+const SHARE_SECTIONS = new Set([
+  'overview',
+  'analytics',
+  'calendar',
+  'open_positions',
+  'closed_trades',
+]);
+
+const DEFAULT_SHARE_SECTIONS = [...SHARE_SECTIONS];
+
+const cleanShareSections = (sections) => {
+  if (!Array.isArray(sections)) return DEFAULT_SHARE_SECTIONS;
+  const cleaned = [...new Set(sections.map((item) => String(item || '').trim()))]
+    .filter((item) => SHARE_SECTIONS.has(item));
+  return cleaned.length ? cleaned : DEFAULT_SHARE_SECTIONS;
+};
+
 const serializeShareLink = (row) => ({
   token: row.token,
   accountId: row.account_id,
@@ -4125,13 +4142,23 @@ app.post('/api/share-links', async (req, res) => {
     return res.status(409).json({ error: 'This account has no dashboard data yet. Start the EA once, then create the share link.' });
   }
 
+  const sections = cleanShareSections(req.body?.sections);
+  const shareSnapshot = {
+    ...cloneJSON(snapshot),
+    share_options: {
+      sections,
+      visibility: 'private_link',
+      created_at: new Date().toISOString(),
+    },
+  };
+
   const token = crypto.randomBytes(24).toString('hex');
   const row = {
     token,
     user_id: req.user.id,
     account_id: String(accountId),
     label: String(label || state?.config?.alias || accountId),
-    snapshot: cloneJSON(snapshot),
+    snapshot: shareSnapshot,
     expires_at: shareExpiryToDate(expiry),
   };
 
