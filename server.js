@@ -187,6 +187,31 @@ class SupabaseRestQuery {
     return this;
   }
 
+  neq(column, value) {
+    this.params.set(column, `neq.${encodeFilterValue(value)}`);
+    return this;
+  }
+
+  gt(column, value) {
+    this.params.set(column, `gt.${encodeFilterValue(value)}`);
+    return this;
+  }
+
+  gte(column, value) {
+    this.params.set(column, `gte.${encodeFilterValue(value)}`);
+    return this;
+  }
+
+  lt(column, value) {
+    this.params.set(column, `lt.${encodeFilterValue(value)}`);
+    return this;
+  }
+
+  lte(column, value) {
+    this.params.set(column, `lte.${encodeFilterValue(value)}`);
+    return this;
+  }
+
   is(column, value) {
     this.params.set(column, `is.${encodeFilterValue(value)}`);
     return this;
