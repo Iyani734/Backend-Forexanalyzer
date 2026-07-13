@@ -4631,17 +4631,27 @@ app.get('/api/copy/queue-stats', (req, res) => {
   res.json({ queues: result });
 });
 
-app.post('/api/copy/pairs', (req, res) => {
-  const { masterAccountId, slaveAccountId, lotMultiplier = 1.0, copySL = true, copyTP = true } = req.body;
+const getSlaveIdsForMaster = (masterAccountId, excludeSlaveId = '') => {
+  const ids = [];
+  g_accounts.forEach((state, id) => {
+    if (String(id) === String(excludeSlaveId)) return;
+    if (state.config.role === 'SLAVE' && String(state.config.masterAccountId) === String(masterAccountId)) {
+      ids.push(id);
+    }
+  });
+  return ids;
+};
 
-  if (!masterAccountId || !slaveAccountId) return res.status(400).json({ error: 'masterAccountId and slaveAccountId required' });
-  if (masterAccountId === slaveAccountId)   return res.status(400).json({ error: 'masterAccountId and slaveAccountId must differ' });
-  if (!g_accounts.has(masterAccountId))     return res.status(400).json({ error: `Master account ${masterAccountId} not registered` });
-  if (!g_accounts.has(slaveAccountId))      return res.status(400).json({ error: `Slave account ${slaveAccountId} not registered` });
-  if (!userOwnsAccount(req.user.id, masterAccountId) || !userOwnsAccount(req.user.id, slaveAccountId)) {
-    return res.status(403).json({ error: 'Both copy-pair accounts must belong to your user' });
-  }
+const normalizeCopySlaveIds = (body) => {
+  const raw = Array.isArray(body?.slaveAccountIds)
+    ? body.slaveAccountIds
+    : Array.isArray(body?.slaveIds)
+      ? body.slaveIds
+      : [body?.slaveAccountId];
+  return [...new Set(raw.map((id) => String(id || '').trim()).filter(Boolean))];
+};
 
+const applyCopyPair = ({ masterAccountId, slaveAccountId, lotMultiplier, copySL, copyTP }) => {
   const masterState = g_accounts.get(masterAccountId);
   const slaveState  = g_accounts.get(slaveAccountId);
 
@@ -4652,15 +4662,13 @@ app.post('/api/copy/pairs', (req, res) => {
   slaveState.config.copySL            = copySL;
   slaveState.config.copyTP            = copyTP;
   slaveState.config.active            = true;
-  slaveState.config.pairCreatedAt     = new Date().toISOString();
+  slaveState.config.pairCreatedAt     = slaveState.config.pairCreatedAt || new Date().toISOString();
 
-  persistAccountRegistry();
   scheduleAccountSnapshotPersist(masterState, 0);
   scheduleAccountSnapshotPersist(slaveState, 0);
   g_copyQueues.delete(slaveAccountId);
   g_copyLatency.delete(slaveAccountId);
 
-  // Sync copy settings into the slave's settings file
   const existingSettings = loadAccountSettings(slaveAccountId);
   saveAccountSettings(slaveAccountId, {
     ...existingSettings,
@@ -4675,7 +4683,71 @@ app.post('/api/copy/pairs', (req, res) => {
   sendCommand(slaveAccountId, { action: 'RESUME_TRADING' });
   sendCommand(slaveAccountId, { action: 'RELOAD_SETTINGS' });
 
-  return res.status(201).json({ ok: true, pair: buildPairObject(masterAccountId, slaveAccountId) });
+  return buildPairObject(masterAccountId, slaveAccountId);
+};
+
+app.post('/api/copy/pairs', (req, res) => {
+  const {
+    masterAccountId,
+    lotMultiplier = 1.0,
+    copySL = true,
+    copyTP = true,
+  } = req.body;
+  const slaveAccountIds = normalizeCopySlaveIds(req.body);
+
+  if (!masterAccountId || slaveAccountIds.length === 0) {
+    return res.status(400).json({ error: 'masterAccountId and at least one slave account are required' });
+  }
+  if (!g_accounts.has(masterAccountId)) {
+    return res.status(400).json({ error: `Master account ${masterAccountId} not registered` });
+  }
+  if (!userOwnsAccount(req.user.id, masterAccountId)) {
+    return res.status(403).json({ error: `Master account ${masterAccountId} is not linked to your user` });
+  }
+
+  const masterState = g_accounts.get(masterAccountId);
+  if (masterState.config.role === 'SLAVE') {
+    return res.status(400).json({ error: `Account ${masterAccountId} is already following master ${masterState.config.masterAccountId}. Remove that slave pair before using it as a master.` });
+  }
+
+  for (const slaveAccountId of slaveAccountIds) {
+    if (masterAccountId === slaveAccountId) {
+      return res.status(400).json({ error: `Account ${slaveAccountId} cannot copy itself` });
+    }
+    if (!g_accounts.has(slaveAccountId)) {
+      return res.status(400).json({ error: `Slave account ${slaveAccountId} not registered` });
+    }
+    if (!userOwnsAccount(req.user.id, slaveAccountId)) {
+      return res.status(403).json({ error: `Slave account ${slaveAccountId} is not linked to your user` });
+    }
+    const slaveState = g_accounts.get(slaveAccountId);
+    if (slaveState.config.role === 'MASTER' && getSlaveIdsForMaster(slaveAccountId).length > 0) {
+      return res.status(400).json({ error: `Account ${slaveAccountId} is already a master. Remove its slave pairs before using it as a slave.` });
+    }
+    if (slaveState.config.role === 'SLAVE' && slaveState.config.masterAccountId && String(slaveState.config.masterAccountId) !== String(masterAccountId)) {
+      return res.status(400).json({ error: `Account ${slaveAccountId} already follows master ${slaveState.config.masterAccountId}. Remove that pair before reassigning it.` });
+    }
+  }
+
+  const pairs = slaveAccountIds
+    .map((slaveAccountId) => applyCopyPair({
+      masterAccountId,
+      slaveAccountId,
+      lotMultiplier,
+      copySL,
+      copyTP,
+    }))
+    .filter(Boolean);
+
+  persistAccountRegistry();
+
+  return res.status(201).json({
+    ok: true,
+    pair: pairs[0] || null,
+    pairs,
+    masterAccountId,
+    slaveAccountIds,
+  });
 });
 
 app.put('/api/copy/pairs/:slaveAccountId', (req, res) => {
@@ -4727,6 +4799,7 @@ app.delete('/api/copy/pairs/:slaveAccountId', (req, res) => {
   const slaveState = g_accounts.get(slaveAccountId);
   if (!slaveState) return res.status(404).json({ error: `Slave account ${slaveAccountId} not found` });
   if (!userOwnsAccount(req.user.id, slaveAccountId)) return res.status(403).json({ error: `Account ${slaveAccountId} is not linked to your user` });
+  const masterAccountId = slaveState.config.masterAccountId;
 
   slaveState.config.role            = 'STANDALONE';
   slaveState.config.masterAccountId = null;
@@ -4741,6 +4814,13 @@ app.delete('/api/copy/pairs/:slaveAccountId', (req, res) => {
   g_copyLatency.delete(slaveAccountId);
   persistAccountRegistry();
   scheduleAccountSnapshotPersist(slaveState, 0);
+
+  const masterState = masterAccountId ? g_accounts.get(masterAccountId) : null;
+  if (masterState && masterState.config.role === 'MASTER' && getSlaveIdsForMaster(masterAccountId, slaveAccountId).length === 0) {
+    masterState.config.role = 'STANDALONE';
+    scheduleAccountSnapshotPersist(masterState, 0);
+    persistAccountRegistry();
+  }
 
   sendCommand(slaveAccountId, { action: 'RELOAD_SETTINGS' });
 
