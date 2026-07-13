@@ -363,7 +363,7 @@ const CONFIG = {
   FREE_EA_URL:               process.env.FREE_EA_URL || 'https://www.mql5.com/en/market/product/111375',
   PAID_EA_URL:               process.env.PAID_EA_URL || 'https://www.mql5.com/en/market/product/182969',
   PAID_EA_BUILD_TOKEN:       process.env.PAID_EA_BUILD_TOKEN || '',
-  FREE_ACCOUNT_LIMIT:         +(process.env.FREE_ACCOUNT_LIMIT || 1),
+  FREE_ACCOUNT_LIMIT:         +(process.env.FREE_ACCOUNT_LIMIT || 3),
   PAID_ACCOUNT_LIMIT:         +(process.env.PAID_ACCOUNT_LIMIT || 5),
 
   FRONTEND_URL:              (process.env.FRONTEND_URL || 'https://forexanalyzerpro.com').replace(/\/+$/, ''),
@@ -1891,6 +1891,32 @@ const serializeAdminAccountInsight = (row = {}) => {
   const balance = numericOrNull(firstValue(account.balance, row.balance));
   const realizedProfit = realizedProfitFromHistory(history);
   const estimatedInitialDeposit = balance === null ? null : balance - realizedProfit;
+  const firstDeposit = numericOrNull(firstValue(
+    account.first_deposit,
+    account.initial_deposit,
+    account.starting_deposit,
+    meta.first_deposit,
+  ));
+  const totalDeposits = numericOrNull(firstValue(
+    account.total_deposits,
+    account.deposits_total,
+    meta.total_deposits,
+  ));
+  const totalWithdrawals = numericOrNull(firstValue(
+    account.total_withdrawals,
+    account.withdrawals_total,
+    meta.total_withdrawals,
+  ));
+  const netDeposits = numericOrNull(firstValue(
+    account.net_deposits,
+    meta.net_deposits,
+  ));
+  const totalCredit = numericOrNull(firstValue(
+    account.total_credit,
+    account.credit_total,
+    meta.total_credit,
+  ));
+  const initialDeposit = firstDeposit !== null ? firstDeposit : estimatedInitialDeposit;
 
   const broker = boundedText(firstValue(account.broker, account.company, row.broker, meta.broker, meta.company, state?.config?.broker), 'Unknown broker');
   const serverName = boundedText(firstValue(account.server, meta.server, row.server_name, state?.config?.server), '', 120);
@@ -1931,6 +1957,13 @@ const serializeAdminAccountInsight = (row = {}) => {
     equity: numericOrNull(firstValue(account.equity, row.equity)),
     runningProfit: numericOrNull(firstValue(account.profit, row.running_profit)),
     realizedProfit,
+    initialDeposit,
+    initialDepositSource: firstDeposit !== null ? 'ea' : 'estimated',
+    firstDeposit,
+    totalDeposits,
+    totalWithdrawals,
+    netDeposits,
+    totalCredit,
     estimatedInitialDeposit,
     openTrades: openPositions.length || numericOrNull(row.open_trades) || 0,
     closedTrades: history.length || numericOrNull(row.closed_trades) || 0,
