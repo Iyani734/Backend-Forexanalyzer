@@ -363,6 +363,11 @@ const CONFIG = {
   FREE_EA_URL:               process.env.FREE_EA_URL || 'https://www.mql5.com/en/market/product/111375',
   PAID_EA_URL:               process.env.PAID_EA_URL || 'https://www.mql5.com/en/market/product/182969',
   PAID_EA_BUILD_TOKEN:       process.env.PAID_EA_BUILD_TOKEN || '',
+  PAID_EA_ACCESS_WINDOW_HOURS: +(process.env.PAID_EA_ACCESS_WINDOW_HOURS || 48),
+  PAID_EA_RENEWAL_MIN_MS:    +(process.env.PAID_EA_RENEWAL_MIN_MS || 12 * 60 * 60 * 1000),
+  PAID_EA_REQUIRE_MARKET_LICENSE: process.env.PAID_EA_REQUIRE_MARKET_LICENSE === 'true',
+  PAID_EA_PERMANENT_LICENSE_TYPES: process.env.PAID_EA_PERMANENT_LICENSE_TYPES || 'LICENSE_FULL,FULL,2',
+  PAID_EA_RENTAL_LICENSE_TYPES: process.env.PAID_EA_RENTAL_LICENSE_TYPES || 'LICENSE_TIME,TIME,3',
   FREE_ACCOUNT_LIMIT:         +(process.env.FREE_ACCOUNT_LIMIT || 3),
   PAID_ACCOUNT_LIMIT:         +(process.env.PAID_ACCOUNT_LIMIT || 5),
 
@@ -372,6 +377,11 @@ const CONFIG = {
   SUPPORT_FROM_EMAIL:        process.env.SUPPORT_FROM_EMAIL || 'ForexAnalyzer Pro <support@forexanalyzerpro.com>',
   RESEND_API_KEY:            process.env.RESEND_API_KEY || '',
   REFERRAL_BONUS_DAYS:       +(process.env.REFERRAL_BONUS_DAYS || 7),
+  STREAK_TIMEZONE:           process.env.STREAK_TIMEZONE || 'Africa/Nairobi',
+  STREAK_BASE_RESTORES:      +(process.env.STREAK_BASE_RESTORES || 3),
+  STREAK_ADVANCED_RESTORES:  +(process.env.STREAK_ADVANCED_RESTORES || 5),
+  STREAK_ADVANCED_DAYS:      +(process.env.STREAK_ADVANCED_DAYS || 30),
+  STREAK_REQUIRED_ACTIVE_MS: +(process.env.STREAK_REQUIRED_ACTIVE_MS || 3 * 60 * 1000),
 
   METAAPI_TOKEN:             process.env.METAAPI_TOKEN || '',
   METAAPI_PROVISIONING_URL:  (process.env.METAAPI_PROVISIONING_URL || 'https://mt-provisioning-api-v1.agiliumtrade.agiliumtrade.ai').replace(/\/+$/, ''),
@@ -406,6 +416,7 @@ const g_directAccounts          = new Map();
 const g_directSyncTimers        = new Map();
 const g_directSyncInFlight      = new Set();
 const g_directCreateTransactions= new Map();
+const g_paidEaRenewalCache      = new Map();
 
 const cloneJSON = (value) =>
   value === undefined ? undefined : JSON.parse(JSON.stringify(value));
@@ -640,9 +651,12 @@ const serializeTrialLicense = (row, options = {}) => {
   const graceEndsMs = toMs(row?.grace_ends_at) || baseStartMs + (CONFIG.FREE_TRIAL_DAYS + CONFIG.FREE_TRIAL_GRACE_DAYS) * DAY_MS;
   const paidUntilMs = toMs(row?.paid_until);
   const warningStartsMs = graceEndsMs - CONFIG.FREE_TRIAL_WARNING_DAYS * DAY_MS;
-  const paid = row?.plan_mode === 'paid' || (paidUntilMs !== null && paidUntilMs > now);
+  const paid = row?.plan_mode === 'paid'
+    ? (paidUntilMs === null || paidUntilMs > now)
+    : (paidUntilMs !== null && paidUntilMs > now);
   const deviceBlocked = !!options.deviceBlocked;
   const shouldWarn = !paid && !deviceBlocked && now >= warningStartsMs && now < graceEndsMs;
+  const accessEndsMs = paid && paidUntilMs !== null ? paidUntilMs : graceEndsMs;
 
   let status = 'active';
   if (options.migrationRequired) status = 'unconfigured';
@@ -670,9 +684,14 @@ const serializeTrialLicense = (row, options = {}) => {
     trialEndsAt: new Date(trialEndsMs).toISOString(),
     graceEndsAt: new Date(graceEndsMs).toISOString(),
     paidUntil: row?.paid_until || null,
+    paidEaLastSeenAt: row?.paid_ea_last_seen_at || null,
+    paidEaLicenseType: row?.paid_ea_license_type || null,
+    paidEaMarketProductId: row?.paid_ea_market_product_id || null,
+    paidEaAccessWindowHours: CONFIG.PAID_EA_ACCESS_WINDOW_HOURS,
+    deviceLockEmail: options.deviceLockEmail || null,
     warningStartsAt: new Date(warningStartsMs).toISOString(),
     daysUntilTrialEnds: Math.max(0, Math.ceil((trialEndsMs - now) / DAY_MS)),
-    daysUntilAccessEnds: Math.max(0, Math.ceil((graceEndsMs - now) / DAY_MS)),
+    daysUntilAccessEnds: Math.max(0, Math.ceil((accessEndsMs - now) / DAY_MS)),
     freeEaUrl: CONFIG.FREE_EA_URL,
     paidEaUrl: CONFIG.PAID_EA_URL,
     accountLimit: paid ? CONFIG.PAID_ACCOUNT_LIMIT : CONFIG.FREE_ACCOUNT_LIMIT,
@@ -703,6 +722,12 @@ const firstValue = (...values) => {
   return '';
 };
 
+const splitConfigList = (value) =>
+  String(value || '')
+    .split(',')
+    .map(item => item.trim().toUpperCase())
+    .filter(Boolean);
+
 const cleanIdentityText = (value, maxLength = 160) =>
   String(value ?? '')
     .replace(/\s+/g, ' ')
@@ -711,6 +736,24 @@ const cleanIdentityText = (value, maxLength = 160) =>
 
 const normalizeIdentityPart = (value) =>
   cleanIdentityText(value, 220).toLowerCase();
+
+const loadUserLoginEmail = async (userId) => {
+  if (!supabase || !userId) return '';
+
+  const profile = await dbFrom('tradevault_user_profiles')
+    .select('email')
+    .eq('user_id', userId)
+    .maybeSingle();
+  if (!profile.error && profile.data?.email) return cleanIdentityText(profile.data.email, 240);
+
+  const trial = await dbFrom(TRIAL_LICENSE_TABLE)
+    .select('email')
+    .eq('user_id', userId)
+    .maybeSingle();
+  if (!trial.error && trial.data?.email) return cleanIdentityText(trial.data.email, 240);
+
+  return '';
+};
 
 const compactMetadata = (metadata = {}) => {
   const out = {};
@@ -805,12 +848,16 @@ const recordTrialIdentityClaim = async (user, claimType, claimHash, metadata = {
 
   if (existing.data?.user_id && existing.data.user_id !== user.id) {
     if (!blocking) return { ok: true, conflict: existing.data, blocked: false };
+    const conflictEmail = await loadUserLoginEmail(existing.data.user_id);
     return {
       ok: false,
       blocked: true,
       claimType: cleanType,
       conflict: existing.data,
-      message: 'This device or MetaTrader account has already started a ForexAnalyzer Pro free trial under another login.',
+      conflictEmail,
+      message: conflictEmail
+        ? `This device is already linked to ${conflictEmail}. Please sign in with that email using the email magic link.`
+        : 'This device or MetaTrader account has already started a ForexAnalyzer Pro free trial under another login.',
     };
   }
 
@@ -948,6 +995,24 @@ const ensureEaCanClaimMtAccount = async (req, res, accountId, payload = {}, stat
 const readEaProductProof = (req) => {
   const body = req.body && typeof req.body === 'object' ? req.body : {};
   const meta = body.meta && typeof body.meta === 'object' ? body.meta : {};
+  const licenseType = firstValue(
+    req.headers['x-ea-license-type'],
+    req.query.licenseType,
+    req.query.license_type,
+    meta.license_type,
+    meta.ea_license_type,
+    body.license_type,
+    body.ea_license_type,
+  ).toUpperCase();
+  const licenseCode = firstValue(
+    req.headers['x-ea-license-code'],
+    req.query.licenseCode,
+    req.query.license_code,
+    meta.license_code,
+    meta.ea_license_code,
+    body.license_code,
+    body.ea_license_code,
+  );
   return {
     edition: firstValue(
       req.headers['x-ea-edition'],
@@ -979,30 +1044,83 @@ const readEaProductProof = (req) => {
       meta.build_token,
       body.build_token,
     ),
+    licenseType,
+    licenseCode,
   };
 };
 
 const wantsPaidEaAccess = (proof) =>
   proof.edition === 'PAID' || proof.productType === 'PREMIUM' || proof.marketProductId === '182969';
 
+const normalizeEaLicenseType = (proof = {}) => {
+  const raw = firstValue(proof.licenseType, proof.licenseCode).toUpperCase();
+  if (!raw) return '';
+  if (raw === '0' || raw === 'FREE') return 'LICENSE_FREE';
+  if (raw === '1' || raw === 'DEMO') return 'LICENSE_DEMO';
+  if (raw === '2' || raw === 'FULL') return 'LICENSE_FULL';
+  if (raw === '3' || raw === 'TIME') return 'LICENSE_TIME';
+  if (raw.startsWith('LICENSE_')) return raw;
+  return raw;
+};
+
+const paidEaLicenseMode = (proof = {}) => {
+  const licenseType = normalizeEaLicenseType(proof);
+  const permanentTypes = new Set(splitConfigList(CONFIG.PAID_EA_PERMANENT_LICENSE_TYPES));
+  const rentalTypes = new Set(splitConfigList(CONFIG.PAID_EA_RENTAL_LICENSE_TYPES));
+  if (permanentTypes.has(licenseType) || permanentTypes.has(String(proof.licenseCode || '').toUpperCase())) return 'permanent';
+  if (rentalTypes.has(licenseType) || rentalTypes.has(String(proof.licenseCode || '').toUpperCase())) return 'rolling';
+  if (!CONFIG.PAID_EA_REQUIRE_MARKET_LICENSE) return 'rolling';
+  return '';
+};
+
 const isValidPaidEaProof = (proof) =>
   !!CONFIG.PAID_EA_BUILD_TOKEN
   && wantsPaidEaAccess(proof)
   && !!proof.buildToken
-  && safeSecretEquals(proof.buildToken, CONFIG.PAID_EA_BUILD_TOKEN);
+  && safeSecretEquals(proof.buildToken, CONFIG.PAID_EA_BUILD_TOKEN)
+  && !!paidEaLicenseMode(proof);
 
 const markUserPaidFromEa = async (userId, proof = {}) => {
   if (!supabase || !userId) return false;
-  const nowIso = new Date().toISOString();
+  const mode = paidEaLicenseMode(proof);
+  if (!mode) return false;
+
+  const now = Date.now();
+  const cached = g_paidEaRenewalCache.get(userId);
+  if (
+    cached &&
+    cached.mode === mode &&
+    cached.expiresAt > now &&
+    cached.licenseType === normalizeEaLicenseType(proof)
+  ) {
+    return true;
+  }
+
+  const nowIso = new Date(now).toISOString();
+  const paidUntil = mode === 'permanent'
+    ? null
+    : new Date(now + Math.max(1, CONFIG.PAID_EA_ACCESS_WINDOW_HOURS) * 60 * 60 * 1000).toISOString();
   const row = {
     user_id: userId,
     plan_mode: 'paid',
-    paid_until: null,
+    paid_until: paidUntil,
+    paid_ea_last_seen_at: nowIso,
+    paid_ea_license_type: normalizeEaLicenseType(proof) || null,
+    paid_ea_market_product_id: proof.marketProductId || null,
     updated_at: nowIso,
   };
 
-  const { error } = await dbFrom(TRIAL_LICENSE_TABLE)
+  let { error } = await dbFrom(TRIAL_LICENSE_TABLE)
     .upsert(row, { onConflict: 'user_id' });
+
+  if (error && /paid_ea_/i.test(error.message || '')) {
+    const fallbackRow = { ...row };
+    delete fallbackRow.paid_ea_last_seen_at;
+    delete fallbackRow.paid_ea_license_type;
+    delete fallbackRow.paid_ea_market_product_id;
+    ({ error } = await dbFrom(TRIAL_LICENSE_TABLE)
+      .upsert(fallbackRow, { onConflict: 'user_id' }));
+  }
 
   if (error) {
     logDbError('mark paid EA license', error);
@@ -1010,7 +1128,13 @@ const markUserPaidFromEa = async (userId, proof = {}) => {
   }
 
   clearUserLicenseCache(userId);
-  console.log(`[License] Paid EA verified for user ${userId}${proof.marketProductId ? ` (MQL5 product ${proof.marketProductId})` : ''}`);
+  g_paidEaRenewalCache.set(userId, {
+    mode,
+    licenseType: normalizeEaLicenseType(proof),
+    expiresAt: now + Math.max(60 * 1000, CONFIG.PAID_EA_RENEWAL_MIN_MS),
+  });
+  const untilText = paidUntil ? ` until ${paidUntil}` : ' permanently';
+  console.log(`[License] Paid EA verified for user ${userId}${untilText}${proof.marketProductId ? ` (MQL5 product ${proof.marketProductId})` : ''}`);
   return true;
 };
 
@@ -1081,6 +1205,7 @@ const ensureUserLicense = async (user, deviceHash = null, identity = {}) => {
 
   let deviceBlocked = false;
   let blockMessage = null;
+  let deviceLockEmail = null;
   if (requestIdentity.deviceHash) {
     const matches = await dbFrom(TRIAL_LICENSE_TABLE)
       .select('user_id,email')
@@ -1089,9 +1214,13 @@ const ensureUserLicense = async (user, deviceHash = null, identity = {}) => {
     if (matches.error) {
       logDbError('check trial device', matches.error);
     } else {
-      deviceBlocked = (matches.data || []).some((match) => match.user_id && match.user_id !== user.id);
-      if (deviceBlocked) {
-        blockMessage = 'This browser is already linked to a different ForexAnalyzer Pro trial account.';
+      const conflict = (matches.data || []).find((match) => match.user_id && match.user_id !== user.id);
+      deviceBlocked = Boolean(conflict);
+      if (conflict) {
+        deviceLockEmail = cleanIdentityText(conflict.email, 240) || await loadUserLoginEmail(conflict.user_id);
+        blockMessage = deviceLockEmail
+          ? `This browser is already linked to ${deviceLockEmail}. Please sign in with that email using the email magic link.`
+          : 'This browser is already linked to a different ForexAnalyzer Pro trial account.';
       }
     }
   }
@@ -1099,10 +1228,11 @@ const ensureUserLicense = async (user, deviceHash = null, identity = {}) => {
   const identityResult = await recordTrialRequestIdentityClaims(user, requestIdentity);
   if (identityResult.blocked) {
     deviceBlocked = true;
+    deviceLockEmail = identityResult.conflictEmail || deviceLockEmail;
     blockMessage = identityResult.message;
   }
 
-  const license = serializeTrialLicense(row, { deviceBlocked, message: blockMessage });
+  const license = serializeTrialLicense(row, { deviceBlocked, message: blockMessage, deviceLockEmail });
   g_userLicenseCache.set(cacheKey, { license, expiresAt: Date.now() + 60 * 1000 });
   return license;
 };
@@ -1120,8 +1250,13 @@ const isDashboardReadRequest = (req) => {
   if (req.path.startsWith('/referrals')) return true;
   if (req.path.startsWith('/support')) return true;
   if (req.path.startsWith('/activity')) return true;
+  if (req.path.startsWith('/streak')) return true;
+  if (req.method === 'POST' && req.path === '/auth/ea-key/rotate') return true;
+  if (req.method === 'POST' && req.path === '/accounts/register') return true;
   if (req.method !== 'GET') return false;
   if (req.path === '/accounts') return true;
+  if (req.path === '/settings/defaults') return true;
+  if (/^\/accounts\/[^/]+\/settings$/.test(req.path)) return true;
   if (/^\/accounts\/[^/]+\/(dashboard|status|positions|history|analytics)$/.test(req.path)) return true;
   return false;
 };
@@ -1132,7 +1267,7 @@ const enforceTrialAccess = (req, res, next) => {
   return res.status(status).json({
     error: req.license.deviceBlocked
       ? 'This device or MetaTrader account is already linked to a different ForexAnalyzer Pro trial account.'
-      : 'Your free trial has ended. Upgrade on MQL5 to unlock this feature.',
+      : 'Your free trial has ended. Dashboard, pricing, support, Connect Account, and EA key setup remain available so you can upgrade or get help.',
     license: req.license,
   });
 };
@@ -1685,7 +1820,9 @@ const ensureUserCanAddAccount = async (userId, accountId) => {
   const current = countOwnedAccounts(userId);
   if (current >= limit) {
     const err = new Error(
-      `Account limit reached. Your ${license?.paid ? 'paid' : 'free'} plan allows ${limit} account${limit === 1 ? '' : 's'}. Upgrade or remove an account before connecting another.`,
+      license?.paid
+        ? `Account limit reached. Your paid plan allows ${limit} account${limit === 1 ? '' : 's'}. Remove an account before connecting another.`
+        : `Free account limit reached. The free plan allows ${limit} account${limit === 1 ? '' : 's'}. Connect this account with the paid EA to unlock paid access and add more accounts.`,
     );
     err.statusCode = 402;
     err.accountLimit = limit;
@@ -1736,6 +1873,8 @@ const REFERRAL_CODE_TABLE = 'tradevault_referral_codes';
 const REFERRAL_TABLE = 'tradevault_referrals';
 const FEEDBACK_TABLE = 'tradevault_feedback_responses';
 const ACTIVITY_TABLE = 'tradevault_user_activity_events';
+const STREAK_TABLE = 'tradevault_user_streaks';
+const STREAK_EVENT_TABLE = 'tradevault_streak_events';
 
 const SUPPORT_CATEGORIES = new Set([
   'account_connection',
@@ -1981,7 +2120,7 @@ const serializeAdminAccountInsight = (row = {}) => {
   };
 };
 
-const serializeAdminUserInsight = ({ userId, profile = {}, license = {}, activity = {}, tickets = {}, feedback = {}, accounts = [] }) => ({
+const serializeAdminUserInsight = ({ userId, profile = {}, license = {}, activity = {}, tickets = {}, feedback = {}, accounts = [], streak = null }) => ({
   userId,
   email: profile.email || license.email || '',
   name: profile.full_name || profile.nickname || profile.email || license.email || 'Trader',
@@ -2003,7 +2142,288 @@ const serializeAdminUserInsight = ({ userId, profile = {}, license = {}, activit
   accountCount: accounts.length,
   totalBalance: accounts.reduce((sum, account) => sum + (Number(account.balance) || 0), 0),
   totalEquity: accounts.reduce((sum, account) => sum + (Number(account.equity) || 0), 0),
+  streak: streak ? serializeTradingStreak(streak, { timezone: streak.timezone || CONFIG.STREAK_TIMEZONE }) : null,
 });
+
+const STREAK_MILESTONES = [5, 30, 60, 100, 200, 365];
+
+const cleanTimezone = (value) => {
+  const candidate = String(value || CONFIG.STREAK_TIMEZONE || 'UTC').trim();
+  try {
+    new Intl.DateTimeFormat('en-US', { timeZone: candidate }).format(new Date());
+    return candidate;
+  } catch {
+    return 'UTC';
+  }
+};
+
+const datePartsForTimezone = (timezone, instant = new Date()) => {
+  const formatter = new Intl.DateTimeFormat('en-US', {
+    timeZone: cleanTimezone(timezone),
+    weekday: 'short',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  });
+  const parts = {};
+  for (const part of formatter.formatToParts(instant)) parts[part.type] = part.value;
+  return {
+    dateKey: `${parts.year}-${parts.month}-${parts.day}`,
+    monthKey: `${parts.year}-${parts.month}`,
+    weekday: parts.weekday || '',
+  };
+};
+
+const shiftDateKey = (dateKey, days) => {
+  const date = new Date(`${dateKey}T12:00:00Z`);
+  date.setUTCDate(date.getUTCDate() + days);
+  return date.toISOString().slice(0, 10);
+};
+
+const isMarketDateKey = (dateKey) => {
+  const day = new Date(`${dateKey}T12:00:00Z`).getUTCDay();
+  return day !== 0 && day !== 6;
+};
+
+const previousMarketDateKey = (dateKey) => {
+  let cursor = shiftDateKey(dateKey, -1);
+  for (let i = 0; i < 7; i += 1) {
+    if (isMarketDateKey(cursor)) return cursor;
+    cursor = shiftDateKey(cursor, -1);
+  }
+  return shiftDateKey(dateKey, -1);
+};
+
+const countMissedMarketDays = (lastActiveDate, today) => {
+  if (!lastActiveDate || lastActiveDate >= today) return 0;
+  let count = 0;
+  let cursor = shiftDateKey(lastActiveDate, 1);
+  for (let i = 0; i < 370 && cursor < today; i += 1) {
+    if (isMarketDateKey(cursor)) count += 1;
+    cursor = shiftDateKey(cursor, 1);
+  }
+  return count;
+};
+
+const parseMilestonesSent = (value) => {
+  if (Array.isArray(value)) return value.map(Number).filter(Number.isFinite);
+  if (typeof value === 'string') {
+    try { return parseMilestonesSent(JSON.parse(value)); } catch { return []; }
+  }
+  return [];
+};
+
+const restoreLimitForStreak = (currentStreak) =>
+  Number(currentStreak || 0) >= CONFIG.STREAK_ADVANCED_DAYS
+    ? CONFIG.STREAK_ADVANCED_RESTORES
+    : CONFIG.STREAK_BASE_RESTORES;
+
+const consistencyLabelForStreak = (currentStreak) => {
+  if (currentStreak >= 100) return 'elite';
+  if (currentStreak >= 30) return 'disciplined';
+  if (currentStreak >= 5) return 'building';
+  return 'new';
+};
+
+const nextStreakMilestone = (currentStreak) =>
+  STREAK_MILESTONES.find(days => days > Number(currentStreak || 0)) || null;
+
+const serializeTradingStreak = (row = {}, options = {}) => {
+  const timezone = cleanTimezone(options.timezone || row.timezone);
+  const { dateKey: today, monthKey, weekday } = datePartsForTimezone(timezone);
+  const marketDay = !['Sat', 'Sun'].includes(weekday);
+  const lastActiveDate = row.last_active_date || null;
+  const currentStreak = Math.max(0, Number(row.current_streak) || 0);
+  const restoreLimit = restoreLimitForStreak(Math.max(currentStreak, Number(row.restore_limit) || 0));
+  const restoresUsedThisMonth = row.monthly_restore_period === monthKey
+    ? Math.max(0, Number(row.monthly_restore_count) || 0)
+    : 0;
+  const activeSessionMs = Math.max(0, Number(options.activeSessionMs) || 0);
+  const requiredActiveMs = Math.max(1, CONFIG.STREAK_REQUIRED_ACTIVE_MS);
+  const active = marketDay && lastActiveDate === today && row.status === 'active';
+
+  return {
+    currentStreak,
+    longestStreak: Math.max(currentStreak, Number(row.longest_streak) || 0),
+    active,
+    fireState: marketDay ? (active ? 'burning' : 'dull') : 'paused',
+    status: marketDay ? (active ? 'active' : (row.status || 'inactive')) : 'paused',
+    activationPending: marketDay && !active,
+    requiredActiveMs,
+    activeSessionMs,
+    activationProgress: Math.min(1, activeSessionMs / requiredActiveMs),
+    today,
+    timezone,
+    marketDay,
+    marketPaused: !marketDay,
+    lastActiveDate,
+    lastSeenAt: row.last_seen_at || null,
+    restoreLimit,
+    restoresUsedThisMonth,
+    restoresRemaining: Math.max(0, restoreLimit - restoresUsedThisMonth),
+    totalRestoresUsed: Math.max(0, Number(row.total_restores_used) || 0),
+    monthlyRestorePeriod: row.monthly_restore_period || monthKey,
+    nextMilestone: nextStreakMilestone(currentStreak),
+    milestonesSent: parseMilestonesSent(row.milestones_sent),
+    consistencyLabel: consistencyLabelForStreak(currentStreak),
+    restored: Boolean(options.restored),
+    lost: Boolean(options.lost),
+    restoresUsed: Math.max(0, Number(options.restoresUsed) || 0),
+    milestoneAchieved: options.milestoneAchieved || null,
+  };
+};
+
+const isMissingStreakTable = (error) =>
+  error?.code === '42P01' || /tradevault_user_streaks|tradevault_streak_events/i.test(error?.message || '');
+
+const loadStreakRow = async (userId) => {
+  const { data, error } = await dbFrom(STREAK_TABLE)
+    .select('*')
+    .eq('user_id', userId)
+    .maybeSingle();
+  if (error) throw error;
+  return data || null;
+};
+
+const recordStreakEvent = async (row) => {
+  const { error } = await dbFrom(STREAK_EVENT_TABLE).insert(row);
+  if (error && !isMissingStreakTable(error)) logDbError(`streak event:${row.user_id}`, error);
+};
+
+const applyStreakCheckIn = async (req) => {
+  const body = req.body || {};
+  const metadata = body.metadata && typeof body.metadata === 'object' && !Array.isArray(body.metadata)
+    ? body.metadata
+    : {};
+  const timezone = cleanTimezone(
+    body.timezone ||
+    metadata.timezone ||
+    req.headers['x-fap-timezone'] ||
+    req.headers['x-timezone'] ||
+    CONFIG.STREAK_TIMEZONE,
+  );
+  const { dateKey: today, monthKey, weekday } = datePartsForTimezone(timezone);
+  const marketDay = !['Sat', 'Sun'].includes(weekday);
+  const nowIso = new Date().toISOString();
+  const activeSessionMs = Math.max(0, Number(metadata.activeSessionMs || body.activeSessionMs) || 0);
+  const shouldActivate = marketDay && activeSessionMs >= Math.max(1, CONFIG.STREAK_REQUIRED_ACTIVE_MS);
+
+  const existing = await loadStreakRow(req.user.id);
+  const base = existing || {
+    user_id: req.user.id,
+    current_streak: 0,
+    longest_streak: 0,
+    monthly_restore_count: 0,
+    total_restores_used: 0,
+    restore_limit: CONFIG.STREAK_BASE_RESTORES,
+    milestones_sent: [],
+  };
+
+  let row = {
+    ...base,
+    user_id: req.user.id,
+    timezone,
+    last_seen_at: nowIso,
+    updated_at: nowIso,
+  };
+  let restored = false;
+  let lost = false;
+  let restoresUsed = 0;
+  let milestoneAchieved = null;
+
+  if (!marketDay) {
+    row.status = 'paused';
+  } else if (row.last_active_date === today) {
+    row.status = 'active';
+  } else if (!shouldActivate) {
+    row.status = row.current_streak > 0 ? 'pending' : 'inactive';
+  } else {
+    const lastActiveDate = row.last_active_date || null;
+    const previousMarketDate = previousMarketDateKey(today);
+    const currentBefore = Math.max(0, Number(row.current_streak) || 0);
+    const samePeriod = row.monthly_restore_period === monthKey;
+    const currentMonthlyRestoreCount = samePeriod ? Math.max(0, Number(row.monthly_restore_count) || 0) : 0;
+    const restoreLimit = restoreLimitForStreak(currentBefore);
+    let nextCurrent = 1;
+    let nextMonthlyRestoreCount = currentMonthlyRestoreCount;
+    let nextTotalRestores = Math.max(0, Number(row.total_restores_used) || 0);
+
+    if (!lastActiveDate) {
+      nextCurrent = 1;
+    } else if (lastActiveDate === previousMarketDate) {
+      nextCurrent = currentBefore + 1;
+    } else {
+      const missed = countMissedMarketDays(lastActiveDate, today);
+      if (missed > 0 && currentBefore > 0 && currentMonthlyRestoreCount + missed <= restoreLimit) {
+        restored = true;
+        restoresUsed = missed;
+        nextCurrent = currentBefore + 1;
+        nextMonthlyRestoreCount += missed;
+        nextTotalRestores += missed;
+      } else {
+        lost = currentBefore > 0;
+        nextCurrent = 1;
+        nextMonthlyRestoreCount = 0;
+      }
+    }
+
+    const milestonesSent = parseMilestonesSent(row.milestones_sent);
+    if (STREAK_MILESTONES.includes(nextCurrent) && !milestonesSent.includes(nextCurrent)) {
+      milestonesSent.push(nextCurrent);
+      milestoneAchieved = {
+        days: nextCurrent,
+        title: `${nextCurrent}-day trading streak`,
+        message: 'Great discipline. You kept showing up on market days.',
+      };
+    }
+
+    row = {
+      ...row,
+      current_streak: nextCurrent,
+      longest_streak: Math.max(nextCurrent, Number(row.longest_streak) || 0),
+      last_active_date: today,
+      status: 'active',
+      monthly_restore_period: monthKey,
+      monthly_restore_count: nextMonthlyRestoreCount,
+      total_restores_used: nextTotalRestores,
+      restore_limit: restoreLimitForStreak(nextCurrent),
+      milestones_sent: milestonesSent,
+    };
+  }
+
+  const { data, error } = await dbFrom(STREAK_TABLE)
+    .upsert(row, { onConflict: 'user_id' })
+    .select('*')
+    .maybeSingle();
+  if (error) throw error;
+
+  const saved = data || row;
+  if (shouldActivate && marketDay) {
+    recordStreakEvent({
+      user_id: req.user.id,
+      event_type: saved.last_active_date === today ? 'check_in' : 'seen',
+      activity_date: today,
+      streak_count: Math.max(0, Number(saved.current_streak) || 0),
+      used_restore: restored,
+      restores_used: restoresUsed,
+      metadata: {
+        source: cleanSupportText(metadata.source || body.source || 'site_open', 80),
+        pagePath: cleanSupportText(metadata.pagePath || body.pagePath || '', 240),
+        activeSessionMs,
+      },
+      created_at: nowIso,
+    }).catch(err => logDbError(`streak event:${req.user.id}`, err));
+  }
+
+  return serializeTradingStreak(saved, {
+    timezone,
+    activeSessionMs,
+    restored,
+    lost,
+    restoresUsed,
+    milestoneAchieved,
+  });
+};
 
 const loadSupportTicket = async (ticketId) => {
   const { data, error } = await dbFrom(SUPPORT_TICKET_TABLE)
@@ -2762,7 +3182,12 @@ const ensureEaCanUseAccount = async (req, res, accountId) => {
     await setAccountOwner(accountId, req.eaUserId);
     return true;
   } catch (e) {
-    res.status(e.statusCode || 403).json({ error: e.message });
+    res.status(e.statusCode || 403).json({
+      error: e.message,
+      accountLimit: e.accountLimit,
+      currentAccounts: e.currentAccounts,
+      requiresPaidEa: e.statusCode === 402,
+    });
     return false;
   }
 };
@@ -2778,6 +3203,7 @@ eaRouter.use(async (req, res, next) => {
   const ownerId = await lookupEaKeyOwner(key);
   if (!ownerId) return res.status(401).json({ error: 'Unauthorized EA key' });
 
+  let license = null;
   const paidProof = readEaProductProof(req);
   if (wantsPaidEaAccess(paidProof)) {
     if (!CONFIG.PAID_EA_BUILD_TOKEN) {
@@ -2786,12 +3212,19 @@ eaRouter.use(async (req, res, next) => {
       });
     }
     if (!isValidPaidEaProof(paidProof)) {
-      return res.status(403).json({ error: 'Invalid paid EA build token' });
+      license = await ensureUserLicense({ id: ownerId, email: '' });
+      if (!license?.paid || !license?.hasFullAccess) {
+        return res.status(403).json({
+          error: 'Invalid paid EA proof. The paid EA must send the correct paid build token.',
+          licenseType: normalizeEaLicenseType(paidProof) || null,
+        });
+      }
+    } else {
+      await markUserPaidFromEa(ownerId, paidProof);
     }
-    await markUserPaidFromEa(ownerId, paidProof);
   }
 
-  const license = await ensureUserLicense({ id: ownerId, email: '' });
+  if (!license) license = await ensureUserLicense({ id: ownerId, email: '' });
   if (!license?.hasFullAccess) {
     return res.status(402).json({
       error: 'Your ForexAnalyzer Pro free trial has ended. Upgrade on MQL5 to keep the EA connected.',
@@ -3957,6 +4390,63 @@ app.post('/api/activity/page-view', async (req, res) => {
   }
 });
 
+app.get('/api/streak/me', async (req, res) => {
+  if (!supabase) {
+    return res.json({
+      databaseDisabled: true,
+      streak: serializeTradingStreak({}, { timezone: CONFIG.STREAK_TIMEZONE }),
+    });
+  }
+
+  try {
+    const timezone = cleanTimezone(
+      req.headers['x-fap-timezone'] ||
+      req.query.timezone ||
+      CONFIG.STREAK_TIMEZONE,
+    );
+    const row = await loadStreakRow(req.user.id);
+    res.json({ streak: serializeTradingStreak(row || {}, { timezone }) });
+  } catch (error) {
+    if (isMissingStreakTable(error)) {
+      return res.json({
+        missingTable: true,
+        streak: serializeTradingStreak({}, { timezone: CONFIG.STREAK_TIMEZONE }),
+      });
+    }
+    logDbError(`streak me:${req.user.id}`, error);
+    res.status(500).json({ error: error.message || 'Could not load trading streak' });
+  }
+});
+
+app.post('/api/streak/check-in', async (req, res) => {
+  if (!supabase) {
+    return res.json({
+      databaseDisabled: true,
+      streak: serializeTradingStreak({}, {
+        timezone: CONFIG.STREAK_TIMEZONE,
+        activeSessionMs: Number(req.body?.metadata?.activeSessionMs || 0),
+      }),
+    });
+  }
+
+  try {
+    const streak = await applyStreakCheckIn(req);
+    res.json({ streak });
+  } catch (error) {
+    if (isMissingStreakTable(error)) {
+      return res.json({
+        missingTable: true,
+        streak: serializeTradingStreak({}, {
+          timezone: CONFIG.STREAK_TIMEZONE,
+          activeSessionMs: Number(req.body?.metadata?.activeSessionMs || 0),
+        }),
+      });
+    }
+    logDbError(`streak check-in:${req.user.id}`, error);
+    res.status(500).json({ error: error.message || 'Could not update trading streak' });
+  }
+});
+
 app.get('/api/auth/me', async (req, res) => {
   const keyRows = supabase
     ? await dbFrom('tradevault_user_ea_keys')
@@ -4393,7 +4883,7 @@ app.get('/api/support/admin/insights', async (req, res) => {
   };
 
   try {
-    const [overviewRows, ticketRows, feedbackRows, activityTodayRows, activityRecentRows] = await Promise.all([
+    const [overviewRows, ticketRows, feedbackRows, activityTodayRows, activityRecentRows, streakRows] = await Promise.all([
       safeSelect('admin overview', dbFrom('forexanalyzer_client_overview')
         .select('*')
         .order('snapshot_updated_at', { ascending: false })
@@ -4417,6 +4907,10 @@ app.get('/api/support/admin/insights', async (req, res) => {
         .eq('event_type', 'page_view')
         .order('created_at', { ascending: false })
         .limit(2000)),
+      safeSelect('admin streaks', dbFrom(STREAK_TABLE)
+        .select('*')
+        .order('last_seen_at', { ascending: false })
+        .limit(1000)),
     ]);
 
     const userIds = new Set();
@@ -4424,6 +4918,7 @@ app.get('/api/support/admin/insights', async (req, res) => {
     for (const row of ticketRows) if (row.user_id) userIds.add(row.user_id);
     for (const row of feedbackRows) if (row.user_id) userIds.add(row.user_id);
     for (const row of activityRecentRows) if (row.user_id) userIds.add(row.user_id);
+    for (const row of streakRows) if (row.user_id) userIds.add(row.user_id);
 
     let profiles = new Map();
     try {
@@ -4434,6 +4929,7 @@ app.get('/api/support/admin/insights', async (req, res) => {
     }
     const accountsByUser = new Map();
     const licenseByUser = new Map();
+    const streakByUser = new Map();
 
     for (const row of overviewRows) {
       if (!row.user_id) continue;
@@ -4444,6 +4940,10 @@ app.get('/api/support/admin/insights', async (req, res) => {
         list.push(next);
         accountsByUser.set(row.user_id, list);
       }
+    }
+
+    for (const row of streakRows) {
+      if (row.user_id && !streakByUser.has(row.user_id)) streakByUser.set(row.user_id, row);
     }
 
     const ticketStatsByUser = new Map();
@@ -4508,6 +5008,7 @@ app.get('/api/support/admin/insights', async (req, res) => {
         tickets: ticketStatsByUser.get(userId) || {},
         feedback: feedbackStatsByUser.get(userId) || {},
         accounts: accountsByUser.get(userId) || [],
+        streak: streakByUser.get(userId) || null,
       });
     }).sort((a, b) => {
       const bSeen = b.lastSeenAt ? new Date(b.lastSeenAt).getTime() : 0;

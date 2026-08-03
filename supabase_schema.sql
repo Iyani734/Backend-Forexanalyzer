@@ -46,8 +46,15 @@ create table if not exists public.tradevault_user_profiles (
   full_name text,
   avatar_url text,
   nickname text,
+  timezone text,
+  created_at timestamptz not null default now(),
   updated_at timestamptz not null default now()
 );
+
+alter table public.tradevault_user_profiles
+  add column if not exists timezone text,
+  add column if not exists created_at timestamptz not null default now(),
+  add column if not exists updated_at timestamptz not null default now();
 
 create table if not exists public.tradevault_user_trials (
   user_id uuid primary key references auth.users(id) on delete cascade,
@@ -57,6 +64,9 @@ create table if not exists public.tradevault_user_trials (
   trial_ends_at timestamptz not null default (now() + interval '30 days'),
   grace_ends_at timestamptz not null default (now() + interval '33 days'),
   paid_until timestamptz,
+  paid_ea_last_seen_at timestamptz,
+  paid_ea_license_type text,
+  paid_ea_market_product_id text,
   device_id_hash text,
   device_first_seen_at timestamptz,
   created_at timestamptz not null default now(),
@@ -70,6 +80,9 @@ alter table public.tradevault_user_trials
   add column if not exists trial_ends_at timestamptz not null default (now() + interval '30 days'),
   add column if not exists grace_ends_at timestamptz not null default (now() + interval '33 days'),
   add column if not exists paid_until timestamptz,
+  add column if not exists paid_ea_last_seen_at timestamptz,
+  add column if not exists paid_ea_license_type text,
+  add column if not exists paid_ea_market_product_id text,
   add column if not exists device_id_hash text,
   add column if not exists device_first_seen_at timestamptz,
   add column if not exists created_at timestamptz not null default now(),
@@ -245,6 +258,78 @@ create index if not exists tradevault_user_activity_events_user_created_idx
 create index if not exists tradevault_user_activity_events_page_created_idx
   on public.tradevault_user_activity_events (page_path, created_at desc);
 
+create table if not exists public.tradevault_user_streaks (
+  user_id uuid primary key references auth.users(id) on delete cascade,
+  current_streak integer not null default 0,
+  longest_streak integer not null default 0,
+  last_active_date date,
+  last_seen_at timestamptz,
+  timezone text,
+  status text not null default 'inactive',
+  monthly_restore_period text,
+  monthly_restore_count integer not null default 0,
+  total_restores_used integer not null default 0,
+  restore_limit integer not null default 3,
+  milestones_sent jsonb not null default '[]'::jsonb,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+
+alter table public.tradevault_user_streaks
+  add column if not exists current_streak integer not null default 0,
+  add column if not exists longest_streak integer not null default 0,
+  add column if not exists last_active_date date,
+  add column if not exists last_seen_at timestamptz,
+  add column if not exists timezone text,
+  add column if not exists status text not null default 'inactive',
+  add column if not exists monthly_restore_period text,
+  add column if not exists monthly_restore_count integer not null default 0,
+  add column if not exists total_restores_used integer not null default 0,
+  add column if not exists restore_limit integer not null default 3,
+  add column if not exists milestones_sent jsonb not null default '[]'::jsonb,
+  add column if not exists created_at timestamptz not null default now(),
+  add column if not exists updated_at timestamptz not null default now();
+
+create index if not exists tradevault_user_streaks_last_seen_idx
+  on public.tradevault_user_streaks (last_seen_at desc);
+
+create index if not exists tradevault_user_streaks_last_active_idx
+  on public.tradevault_user_streaks (last_active_date desc);
+
+create table if not exists public.tradevault_streak_events (
+  id uuid primary key default gen_random_uuid(),
+  user_id uuid not null references auth.users(id) on delete cascade,
+  event_type text not null,
+  activity_date date,
+  streak_count integer not null default 0,
+  used_restore boolean not null default false,
+  restores_used integer not null default 0,
+  metadata jsonb not null default '{}'::jsonb,
+  created_at timestamptz not null default now()
+);
+
+create index if not exists tradevault_streak_events_user_created_idx
+  on public.tradevault_streak_events (user_id, created_at desc);
+
+create index if not exists tradevault_streak_events_activity_date_idx
+  on public.tradevault_streak_events (activity_date desc);
+
+create table if not exists public.tradevault_email_logs (
+  id uuid primary key default gen_random_uuid(),
+  user_id uuid references auth.users(id) on delete set null,
+  email text,
+  email_type text not null,
+  dedupe_key text not null unique,
+  metadata jsonb not null default '{}'::jsonb,
+  sent_at timestamptz not null default now()
+);
+
+create index if not exists tradevault_email_logs_user_type_idx
+  on public.tradevault_email_logs (user_id, email_type, sent_at desc);
+
+create index if not exists tradevault_email_logs_type_sent_idx
+  on public.tradevault_email_logs (email_type, sent_at desc);
+
 create table if not exists public.tradevault_support_agents (
   user_id uuid primary key references auth.users(id) on delete cascade,
   role text not null default 'agent',
@@ -305,6 +390,41 @@ create index if not exists tradevault_support_tickets_status_priority_idx
 create index if not exists tradevault_support_messages_ticket_idx
   on public.tradevault_support_messages (ticket_id, created_at asc);
 
+create table if not exists public.tradevault_support_ticket_rollups (
+  id uuid primary key default gen_random_uuid(),
+  ticket_id uuid,
+  user_id uuid,
+  account_id text,
+  category text,
+  priority text,
+  status text not null default 'closed',
+  message_count integer not null default 0,
+  created_at timestamptz,
+  last_message_at timestamptz,
+  archived_at timestamptz not null default now()
+);
+
+alter table public.tradevault_support_ticket_rollups
+  add column if not exists ticket_id uuid,
+  add column if not exists user_id uuid,
+  add column if not exists account_id text,
+  add column if not exists category text,
+  add column if not exists priority text,
+  add column if not exists status text not null default 'closed',
+  add column if not exists message_count integer not null default 0,
+  add column if not exists created_at timestamptz,
+  add column if not exists last_message_at timestamptz,
+  add column if not exists archived_at timestamptz not null default now();
+
+create unique index if not exists tradevault_support_ticket_rollups_ticket_idx
+  on public.tradevault_support_ticket_rollups (ticket_id);
+
+create index if not exists tradevault_support_ticket_rollups_status_archived_idx
+  on public.tradevault_support_ticket_rollups (status, archived_at desc);
+
+create index if not exists tradevault_support_ticket_rollups_user_archived_idx
+  on public.tradevault_support_ticket_rollups (user_id, archived_at desc);
+
 alter table public.tradevault_kv_store enable row level security;
 alter table public.tradevault_account_settings enable row level security;
 alter table public.tradevault_account_alerts enable row level security;
@@ -321,9 +441,13 @@ alter table public.tradevault_referral_codes enable row level security;
 alter table public.tradevault_referrals enable row level security;
 alter table public.tradevault_feedback_responses enable row level security;
 alter table public.tradevault_user_activity_events enable row level security;
+alter table public.tradevault_user_streaks enable row level security;
+alter table public.tradevault_streak_events enable row level security;
+alter table public.tradevault_email_logs enable row level security;
 alter table public.tradevault_support_agents enable row level security;
 alter table public.tradevault_support_tickets enable row level security;
 alter table public.tradevault_support_messages enable row level security;
+alter table public.tradevault_support_ticket_rollups enable row level security;
 
 drop policy if exists trial_identity_claims_select_own_or_agent on public.tradevault_trial_identity_claims;
 create policy trial_identity_claims_select_own_or_agent
@@ -397,6 +521,60 @@ create policy activity_events_select_own_or_agent
     )
   );
 
+drop policy if exists user_streaks_select_own_or_agent on public.tradevault_user_streaks;
+create policy user_streaks_select_own_or_agent
+  on public.tradevault_user_streaks
+  for select
+  using (
+    auth.uid() = user_id
+    or exists (
+      select 1 from public.tradevault_support_agents a
+      where a.user_id = auth.uid()
+    )
+  );
+
+drop policy if exists user_streaks_insert_own on public.tradevault_user_streaks;
+create policy user_streaks_insert_own
+  on public.tradevault_user_streaks
+  for insert
+  with check (auth.uid() = user_id);
+
+drop policy if exists user_streaks_update_own on public.tradevault_user_streaks;
+create policy user_streaks_update_own
+  on public.tradevault_user_streaks
+  for update
+  using (auth.uid() = user_id)
+  with check (auth.uid() = user_id);
+
+drop policy if exists streak_events_select_own_or_agent on public.tradevault_streak_events;
+create policy streak_events_select_own_or_agent
+  on public.tradevault_streak_events
+  for select
+  using (
+    auth.uid() = user_id
+    or exists (
+      select 1 from public.tradevault_support_agents a
+      where a.user_id = auth.uid()
+    )
+  );
+
+drop policy if exists streak_events_insert_own on public.tradevault_streak_events;
+create policy streak_events_insert_own
+  on public.tradevault_streak_events
+  for insert
+  with check (auth.uid() = user_id);
+
+drop policy if exists email_logs_select_agent on public.tradevault_email_logs;
+create policy email_logs_select_agent
+  on public.tradevault_email_logs
+  for select
+  using (
+    exists (
+      select 1 from public.tradevault_support_agents a
+      where a.user_id = auth.uid()
+    )
+  );
+
 drop policy if exists support_agents_select_own on public.tradevault_support_agents;
 create policy support_agents_select_own
   on public.tradevault_support_agents
@@ -465,6 +643,17 @@ create policy support_messages_insert_own_or_agent
     )
   );
 
+drop policy if exists support_ticket_rollups_select_agent on public.tradevault_support_ticket_rollups;
+create policy support_ticket_rollups_select_agent
+  on public.tradevault_support_ticket_rollups
+  for select
+  using (
+    exists (
+      select 1 from public.tradevault_support_agents a
+      where a.user_id = auth.uid()
+    )
+  );
+
 -- Admin/reporting helper.
 -- View this in Supabase Table Editor to see each profile, linked MT5 account,
 -- latest balance/equity, broker, role, trade count, and online snapshot status.
@@ -481,6 +670,7 @@ select
   t.grace_ends_at,
   t.paid_until,
   case
+    when t.plan_mode = 'paid' and (t.paid_until is null or t.paid_until > now()) then 'paid'
     when t.paid_until is not null and t.paid_until > now() then 'paid'
     when t.grace_ends_at is not null and t.grace_ends_at <= now() then 'expired'
     when t.trial_ends_at is not null and t.trial_ends_at <= now() then 'grace'
@@ -550,7 +740,10 @@ select
     when (s.processed_data #>> '{account,profit}') ~ '^-?[0-9]+(\.[0-9]+)?$'
       then (s.processed_data #>> '{account,profit}')::numeric
     else null
-  end as running_profit
+  end as running_profit,
+  t.paid_ea_last_seen_at,
+  t.paid_ea_license_type,
+  t.paid_ea_market_product_id
 from public.tradevault_user_profiles p
 left join public.tradevault_user_trials t
   on t.user_id = p.user_id
