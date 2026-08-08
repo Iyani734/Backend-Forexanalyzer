@@ -245,12 +245,36 @@ class SupabaseRestQuery {
     return this.execute().catch(reject);
   }
 
+  cloneForClient(client) {
+    const next = new SupabaseRestQuery(client, this.schema, this.table);
+    next.method = this.method;
+    next.body = this.body === undefined
+      ? undefined
+      : JSON.parse(JSON.stringify(this.body));
+    next.params = new URLSearchParams(this.params.toString());
+    next.selectColumns = this.selectColumns;
+    next.singleMode = this.singleMode;
+    next.prefer = [...this.prefer];
+    return next;
+  }
+
+  isWrite() {
+    return this.method !== 'GET';
+  }
+
   async execute() {
+    if (this.client && typeof this.client.executeQuery === 'function') {
+      return this.client.executeQuery(this);
+    }
+    return this.executeAgainst(this.client);
+  }
+
+  async executeAgainst(client) {
     const query = this.params.toString();
-    const url = `${this.client.url}/rest/v1/${encodeURIComponent(this.table)}${query ? `?${query}` : ''}`;
+    const url = `${client.url}/rest/v1/${encodeURIComponent(this.table)}${query ? `?${query}` : ''}`;
     const headers = {
-      apikey: this.client.key,
-      authorization: `Bearer ${this.client.key}`,
+      apikey: client.key,
+      authorization: `Bearer ${client.key}`,
       accept: 'application/json',
     };
 
@@ -265,16 +289,28 @@ class SupabaseRestQuery {
     }
     if (this.prefer.length) headers.prefer = [...new Set(this.prefer)].join(',');
 
-    const res = await nodeHttpsFetch(url, {
-      method: this.method,
-      headers,
-      body: this.body === undefined ? undefined : JSON.stringify(this.body),
-    });
-
-    const text = await res.text();
+    let res;
     let payload = null;
-    if (text) {
-      try { payload = JSON.parse(text); } catch { payload = text; }
+    try {
+      res = await nodeHttpsFetch(url, {
+        method: this.method,
+        headers,
+        body: this.body === undefined ? undefined : JSON.stringify(this.body),
+      });
+
+      const text = await res.text();
+      if (text) {
+        try { payload = JSON.parse(text); } catch { payload = text; }
+      }
+    } catch (error) {
+      return {
+        data: null,
+        error: {
+          status: 0,
+          message: error?.message || 'Supabase network request failed',
+          details: error,
+        },
+      };
     }
 
     const error = makeSupabaseError(res.status, payload);
@@ -305,24 +341,243 @@ const createSupabaseRestClient = (url, key) => ({
   },
   auth: {
     async getUser(token) {
-      const res = await nodeHttpsFetch(`${String(url || '').replace(/\/+$/, '')}/auth/v1/user`, {
-        method: 'GET',
-        headers: {
-          apikey: key,
-          authorization: `Bearer ${token}`,
-          accept: 'application/json',
-        },
-      });
-      const text = await res.text();
+      let res;
       let payload = null;
-      if (text) {
-        try { payload = JSON.parse(text); } catch { payload = text; }
+      try {
+        res = await nodeHttpsFetch(`${String(url || '').replace(/\/+$/, '')}/auth/v1/user`, {
+          method: 'GET',
+          headers: {
+            apikey: key,
+            authorization: `Bearer ${token}`,
+            accept: 'application/json',
+          },
+        });
+        const text = await res.text();
+        if (text) {
+          try { payload = JSON.parse(text); } catch { payload = text; }
+        }
+      } catch (error) {
+        return {
+          data: null,
+          error: {
+            status: 0,
+            message: error?.message || 'Supabase auth network request failed',
+            details: error,
+          },
+        };
       }
       const error = makeSupabaseError(res.status, payload);
       return { data: error ? null : { user: payload }, error };
     },
   },
 });
+
+const maskSupabaseUrl = (url) =>
+  url ? String(url).replace(/\/\/([^./]+)/, '//***') : null;
+
+const isSupabaseFailoverError = (error) => {
+  if (!error) return false;
+  const status = Number(error.status || 0);
+  if (status === 402 || status === 408 || status === 425 || status === 429) return true;
+  if (status >= 500) return true;
+  const message = String(error.message || error.details?.message || '').toLowerCase();
+  return (
+    status === 0 ||
+    message.includes('egress') ||
+    message.includes('quota') ||
+    message.includes('fair use') ||
+    message.includes('network') ||
+    message.includes('timeout') ||
+    message.includes('econn') ||
+    message.includes('enotfound')
+  );
+};
+
+class SupabaseFailoverManager {
+  constructor({
+    primary,
+    backup = null,
+    preferred = 'primary',
+    failoverEnabled = true,
+    mirrorWrites = true,
+    mirrorLogIntervalMs = 60000,
+  }) {
+    this.clients = { primary, backup };
+    this.activeName = preferred === 'backup' && backup ? 'backup' : 'primary';
+    this.failoverEnabled = !!failoverEnabled;
+    this.mirrorWrites = !!mirrorWrites && !!backup;
+    this.mirrorLogIntervalMs = mirrorLogIntervalMs;
+    this.failoverAt = null;
+    this.failoverReason = null;
+    this.lastPrimaryError = null;
+    this.lastBackupError = null;
+    this.lastMirrorError = null;
+    this.lastMirrorLogAt = 0;
+    this.stats = {
+      primary_requests: 0,
+      backup_requests: 0,
+      primary_errors: 0,
+      backup_errors: 0,
+      mirrored_writes: 0,
+      mirror_errors: 0,
+      failovers: 0,
+    };
+  }
+
+  get url() {
+    return this.activeClient()?.url || '';
+  }
+
+  get key() {
+    return this.activeClient()?.key || '';
+  }
+
+  activeClient() {
+    return this.clients[this.activeName] || this.clients.primary || this.clients.backup;
+  }
+
+  backupConfigured() {
+    return !!this.clients.backup;
+  }
+
+  from(table) {
+    return new SupabaseRestQuery(this, 'public', table);
+  }
+
+  schema(schemaName) {
+    return {
+      from: (table) => new SupabaseRestQuery(this, schemaName, table),
+    };
+  }
+
+  databaseStatus() {
+    return {
+      enabled: !!this.activeClient(),
+      active: this.activeName,
+      failover_enabled: this.failoverEnabled,
+      mirror_writes: this.mirrorWrites,
+      backup_configured: this.backupConfigured(),
+      primary_url: maskSupabaseUrl(this.clients.primary?.url),
+      backup_url: maskSupabaseUrl(this.clients.backup?.url),
+      failover_at: this.failoverAt,
+      failover_reason: this.failoverReason,
+      last_primary_error: this.lastPrimaryError,
+      last_backup_error: this.lastBackupError,
+      last_mirror_error: this.lastMirrorError,
+      stats: this.stats,
+    };
+  }
+
+  markError(name, error) {
+    const compact = {
+      at: new Date().toISOString(),
+      status: error?.status || 0,
+      message: error?.message || String(error || 'Unknown Supabase error'),
+      code: error?.code || null,
+    };
+    if (name === 'primary') {
+      this.lastPrimaryError = compact;
+      this.stats.primary_errors += 1;
+    } else if (name === 'backup') {
+      this.lastBackupError = compact;
+      this.stats.backup_errors += 1;
+    } else {
+      this.lastMirrorError = compact;
+      this.stats.mirror_errors += 1;
+    }
+    return compact;
+  }
+
+  switchToBackup(error) {
+    if (!this.failoverEnabled || !this.clients.backup || this.activeName === 'backup') return false;
+    const compact = this.markError('primary', error);
+    this.activeName = 'backup';
+    this.failoverAt = compact.at;
+    this.failoverReason = compact;
+    this.stats.failovers += 1;
+    console.warn(`[Supabase] Primary database failed (${compact.status || 'network'}: ${compact.message}). Switching to backup database.`);
+    return true;
+  }
+
+  shouldMirrorTo(targetName) {
+    if (!this.mirrorWrites || !this.clients[targetName]) return false;
+    if (targetName === 'primary' && this.failoverAt && this.activeName === 'backup') return false;
+    return true;
+  }
+
+  async mirrorQuery(query, targetName) {
+    if (!this.shouldMirrorTo(targetName)) return;
+    const target = this.clients[targetName];
+    const mirrorQuery = query.cloneForClient(target);
+    const result = await mirrorQuery.executeAgainst(target);
+    if (result.error) {
+      const compact = this.markError('mirror', result.error);
+      const now = Date.now();
+      if (now - this.lastMirrorLogAt > this.mirrorLogIntervalMs) {
+        this.lastMirrorLogAt = now;
+        console.warn(`[Supabase] Mirror write to ${targetName} failed (${compact.status || 'network'}: ${compact.message}). Active database write still succeeded.`);
+      }
+      return;
+    }
+    this.stats.mirrored_writes += 1;
+  }
+
+  async executeQuery(query) {
+    const activeName = this.activeName;
+    const active = this.activeClient();
+    if (!active) {
+      return { data: null, error: { status: 503, message: 'Supabase is not configured' } };
+    }
+
+    if (activeName === 'primary') this.stats.primary_requests += 1;
+    if (activeName === 'backup') this.stats.backup_requests += 1;
+
+    let result = await query.cloneForClient(active).executeAgainst(active);
+    if (result.error) {
+      if (activeName === 'primary' && isSupabaseFailoverError(result.error) && this.switchToBackup(result.error)) {
+        const backup = this.activeClient();
+        this.stats.backup_requests += 1;
+        result = await query.cloneForClient(backup).executeAgainst(backup);
+        if (result.error) this.markError('backup', result.error);
+      } else {
+        this.markError(activeName, result.error);
+      }
+    }
+
+    if (!result.error && query.isWrite()) {
+      const targetName = this.activeName === 'primary' ? 'backup' : 'primary';
+      this.mirrorQuery(query, targetName).catch((error) => {
+        const compact = this.markError('mirror', error);
+        console.warn(`[Supabase] Mirror write to ${targetName} threw (${compact.message}).`);
+      });
+    }
+
+    return result;
+  }
+
+  async getUserFromClient(name, token) {
+    const client = this.clients[name];
+    if (!client || !token) return { data: null, error: { status: 503, message: `${name} Supabase is not configured` } };
+    const result = await client.auth.getUser(token);
+    if (result.error) this.markError(name, result.error);
+    return result;
+  }
+
+  auth = {
+    getUser: async (token) => {
+      const first = this.activeName;
+      let result = await this.getUserFromClient(first, token);
+      if (result.error && first === 'primary' && isSupabaseFailoverError(result.error) && this.switchToBackup(result.error)) {
+        result = await this.getUserFromClient('backup', token);
+      }
+      if (result.error && first === 'backup' && this.clients.primary && !isSupabaseFailoverError(result.error)) {
+        const primaryResult = await this.getUserFromClient('primary', token);
+        if (!primaryResult.error) return primaryResult;
+      }
+      return result;
+    },
+  };
+}
 
 // ─── Configuration ────────────────────────────────────────────────────────────
 const CONFIG = {
@@ -352,6 +607,13 @@ const CONFIG = {
 
   SUPABASE_URL:              process.env.SUPABASE_URL || '',
   SUPABASE_SERVICE_ROLE_KEY: process.env.SUPABASE_SERVICE_ROLE_KEY || '',
+  SUPABASE_BACKUP_URL:       process.env.SUPABASE_BACKUP_URL || '',
+  SUPABASE_BACKUP_SERVICE_ROLE_KEY: process.env.SUPABASE_BACKUP_SERVICE_ROLE_KEY || '',
+  SUPABASE_ACTIVE_DATABASE:  process.env.SUPABASE_ACTIVE_DATABASE || 'primary',
+  SUPABASE_FAILOVER_ENABLED: process.env.SUPABASE_FAILOVER_ENABLED !== 'false',
+  SUPABASE_MIRROR_WRITES:    process.env.SUPABASE_MIRROR_WRITES !== 'false',
+  SUPABASE_JWT_SECRET:       process.env.SUPABASE_JWT_SECRET || '',
+  SUPABASE_BACKUP_JWT_SECRET: process.env.SUPABASE_BACKUP_JWT_SECRET || '',
   SUPABASE_SCHEMA:           process.env.SUPABASE_SCHEMA || 'public',
   DB_WRITE_DEBOUNCE_MS:      +(process.env.DB_WRITE_DEBOUNCE_MS || 750),
   ALLOW_LEGACY_EA_KEY:       process.env.ALLOW_LEGACY_EA_KEY !== 'false',
@@ -391,10 +653,25 @@ const CONFIG = {
   METAAPI_HISTORY_LIMIT:     +(process.env.METAAPI_HISTORY_LIMIT || 1000),
 };
 
-const DATABASE_ENABLED = !!(CONFIG.SUPABASE_URL && CONFIG.SUPABASE_SERVICE_ROLE_KEY);
+const PRIMARY_DATABASE_ENABLED = !!(CONFIG.SUPABASE_URL && CONFIG.SUPABASE_SERVICE_ROLE_KEY);
+const BACKUP_DATABASE_ENABLED = !!(CONFIG.SUPABASE_BACKUP_URL && CONFIG.SUPABASE_BACKUP_SERVICE_ROLE_KEY);
+const DATABASE_ENABLED = PRIMARY_DATABASE_ENABLED || BACKUP_DATABASE_ENABLED;
+
+const supabasePrimary = PRIMARY_DATABASE_ENABLED
+  ? createSupabaseRestClient(CONFIG.SUPABASE_URL, CONFIG.SUPABASE_SERVICE_ROLE_KEY)
+  : null;
+const supabaseBackup = BACKUP_DATABASE_ENABLED
+  ? createSupabaseRestClient(CONFIG.SUPABASE_BACKUP_URL, CONFIG.SUPABASE_BACKUP_SERVICE_ROLE_KEY)
+  : null;
 
 const supabase = DATABASE_ENABLED
-  ? createSupabaseRestClient(CONFIG.SUPABASE_URL, CONFIG.SUPABASE_SERVICE_ROLE_KEY)
+  ? new SupabaseFailoverManager({
+      primary: supabasePrimary,
+      backup: supabaseBackup,
+      preferred: supabasePrimary ? CONFIG.SUPABASE_ACTIVE_DATABASE : 'backup',
+      failoverEnabled: CONFIG.SUPABASE_FAILOVER_ENABLED,
+      mirrorWrites: CONFIG.SUPABASE_MIRROR_WRITES,
+    })
   : null;
 
 const g_kvCache                 = new Map();
@@ -520,6 +797,51 @@ const decodeJwtPayload = (token) => {
   }
 };
 
+const base64UrlToBuffer = (value) => {
+  const normalized = String(value || '').replace(/-/g, '+').replace(/_/g, '/');
+  const padded = normalized.padEnd(Math.ceil(normalized.length / 4) * 4, '=');
+  return Buffer.from(padded, 'base64');
+};
+
+const verifySupabaseJwtLocally = (token) => {
+  const secrets = [
+    CONFIG.SUPABASE_JWT_SECRET,
+    CONFIG.SUPABASE_BACKUP_JWT_SECRET,
+  ].filter(Boolean);
+  if (!token || !secrets.length) return null;
+
+  try {
+    const [encodedHeader, encodedPayload, encodedSignature] = String(token).split('.');
+    if (!encodedHeader || !encodedPayload || !encodedSignature) return null;
+
+    const header = JSON.parse(base64UrlToBuffer(encodedHeader).toString('utf8'));
+    if (header.alg && header.alg !== 'HS256') return null;
+
+    const signature = base64UrlToBuffer(encodedSignature);
+    const signedValue = `${encodedHeader}.${encodedPayload}`;
+    const matched = secrets.some((secret) => {
+      const expected = crypto.createHmac('sha256', secret).update(signedValue).digest();
+      return expected.length === signature.length && crypto.timingSafeEqual(expected, signature);
+    });
+    if (!matched) return null;
+
+    const payload = JSON.parse(base64UrlToBuffer(encodedPayload).toString('utf8'));
+    if (!payload.sub) return null;
+    if (payload.exp && payload.exp * 1000 <= Date.now()) return null;
+
+    return {
+      id: payload.sub,
+      email: payload.email || '',
+      user_metadata: payload.user_metadata || {},
+      app_metadata: payload.app_metadata || {},
+      aud: payload.aud,
+      role: payload.role,
+    };
+  } catch {
+    return null;
+  }
+};
+
 const getBearerToken = (req) => {
   const header = req.headers.authorization || '';
   const match = header.match(/^Bearer\s+(.+)$/i);
@@ -540,7 +862,19 @@ const getAuthenticatedUser = async (token) => {
   if (cached && cached.expiresAt > Date.now()) return cached.user;
 
   const { data, error } = await supabase.auth.getUser(token);
-  if (error || !data?.user) return null;
+  if (error || !data?.user) {
+    const shouldUseJwtFallback = isSupabaseFailoverError(error) || supabase.activeName === 'backup';
+    const localUser = shouldUseJwtFallback ? verifySupabaseJwtLocally(token) : null;
+    if (!localUser) return null;
+
+    const payload = decodeJwtPayload(token);
+    const tokenExpiresAt = payload.exp ? payload.exp * 1000 : Date.now() + 5 * 60 * 1000;
+    g_authTokenCache.set(cacheKey, {
+      user: localUser,
+      expiresAt: Math.min(tokenExpiresAt, Date.now() + 10 * 60 * 1000),
+    });
+    return localUser;
+  }
   const payload = decodeJwtPayload(token);
   const tokenExpiresAt = payload.exp ? payload.exp * 1000 : Date.now() + 5 * 60 * 1000;
   g_authTokenCache.set(cacheKey, {
@@ -581,7 +915,7 @@ const upsertUserProfile = (user) => {
 
 const requireUser = async (req, res, next) => {
   if (!DATABASE_ENABLED) {
-    return res.status(503).json({ error: 'Supabase is not configured. Set SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY.' });
+    return res.status(503).json({ error: 'Supabase is not configured. Set SUPABASE_URL/SUPABASE_SERVICE_ROLE_KEY or SUPABASE_BACKUP_URL/SUPABASE_BACKUP_SERVICE_ROLE_KEY.' });
   }
 
   const user = await getAuthenticatedUser(getBearerToken(req));
@@ -4280,8 +4614,11 @@ app.get('/health', (req, res) => res.json({
     locked_alerts:      true,   // v5.1.0: price alerts always on
     server_only_role:   true,   // v5.1.0: EARole set exclusively by server
     supabase_database:  DATABASE_ENABLED,
+    supabase_backup_database: BACKUP_DATABASE_ENABLED,
+    supabase_failover:  !!supabase?.backupConfigured?.(),
     direct_mt_login:    !!CONFIG.METAAPI_TOKEN,
   },
+  database: supabase?.databaseStatus?.() || { enabled: false },
   ea_whitelist_instruction: `MT5: Tools → Options → Expert Advisors → Allow WebRequest → ${CONFIG.PUBLIC_BASE_URL}`,
 }));
 
@@ -4290,6 +4627,7 @@ app.get('/api/health', (req, res) => res.json({
   version: '5.1.0',
   accounts: g_accounts.size,
   supabase_database: DATABASE_ENABLED,
+  database: supabase?.databaseStatus?.() || { enabled: false },
   timestamp: Date.now(),
 }));
 
@@ -4579,8 +4917,11 @@ app.post('/api/support/tickets', async (req, res) => {
     }
 
     const now = new Date().toISOString();
+    const ticketId = crypto.randomUUID();
+    const firstMessageId = crypto.randomUUID();
     const ticketInsert = await dbFrom(SUPPORT_TICKET_TABLE)
       .insert({
+        id: ticketId,
         user_id: req.user.id,
         account_id: accountId || null,
         subject,
@@ -4597,6 +4938,7 @@ app.post('/api/support/tickets', async (req, res) => {
 
     const messageInsert = await dbFrom(SUPPORT_MESSAGE_TABLE)
       .insert({
+        id: firstMessageId,
         ticket_id: ticketInsert.data.id,
         user_id: req.user.id,
         sender_role: 'user',
@@ -4647,8 +4989,10 @@ app.post('/api/support/tickets/:ticketId/messages', async (req, res) => {
     if (body.length < 1) return res.status(400).json({ error: 'Message is required' });
 
     const now = new Date().toISOString();
+    const messageId = crypto.randomUUID();
     const { data, error } = await dbFrom(SUPPORT_MESSAGE_TABLE)
       .insert({
+        id: messageId,
         ticket_id: ticket.id,
         user_id: req.user.id,
         sender_role: 'user',
@@ -4765,8 +5109,10 @@ app.post('/api/support/admin/tickets/:ticketId/messages', async (req, res) => {
 
     const nextStatus = normalizeSupportOption(req.body?.status, SUPPORT_STATUSES, 'pending');
     const now = new Date().toISOString();
+    const messageId = crypto.randomUUID();
     const { data, error } = await dbFrom(SUPPORT_MESSAGE_TABLE)
       .insert({
+        id: messageId,
         ticket_id: ticket.id,
         user_id: req.user.id,
         sender_role: 'agent',
@@ -5948,9 +6294,8 @@ app.get('/api/debug', (req, res) => {
     uptime_seconds:    Math.floor(process.uptime()),
     copy_queue_count:  g_copyQueues.size,
     database:           {
-      enabled: DATABASE_ENABLED,
+      ...(supabase?.databaseStatus?.() || { enabled: false }),
       schema:  CONFIG.SUPABASE_SCHEMA,
-      url:     CONFIG.SUPABASE_URL ? CONFIG.SUPABASE_URL.replace(/\/\/([^./]+)/, '//***') : null,
     },
     settings_dir:      CONFIG.SETTINGS_DIR,
     settings_files:    fs.existsSync(CONFIG.SETTINGS_DIR)
@@ -6004,7 +6349,9 @@ const hydrateDatabase = async () => {
     return;
   }
 
-  console.log(`[Supabase] Connecting to ${CONFIG.SUPABASE_URL} (schema: ${CONFIG.SUPABASE_SCHEMA})`);
+  const dbStatus = supabase.databaseStatus();
+  console.log(`[Supabase] Connecting to ${dbStatus.active} database (schema: ${CONFIG.SUPABASE_SCHEMA})`);
+  console.log(`[Supabase] Primary: ${dbStatus.primary_url || 'not configured'} | Backup: ${dbStatus.backup_url || 'not configured'} | Mirror writes: ${dbStatus.mirror_writes ? 'on' : 'off'}`);
 
   try {
     const { data, error } = await dbFrom('tradevault_kv_store').select('key,value,updated_at');

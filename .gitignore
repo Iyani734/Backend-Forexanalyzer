@@ -6,3 +6,10 @@ npm-debug.log*
 yarn-debug.log*
 yarn-error.log*
 *.log
+supabase-backups/
+*.backup
+roles.sql
+schema.sql
+data.sql
+history_schema.sql
+history_data.sql
